@@ -1,0 +1,177 @@
+diff --git a/genup b/genup
+index 79b5552..10da731 100755
+--- a/genup
++++ b/genup
+@@ -81,6 +81,10 @@ declare -i ARG_IGNORE_REQUIRED_CHANGES=0 ARG_NO_CUSTOM_UPDATERS=0
+ declare -i ARG_NO_FIXUPS=0
+ declare -i ARG_NO_EIX_METADATA_UPDATE=0 ARG_NO_NOCACHE=0
+ declare -i ARG_NO_MODULE_REBUILD=0
++declare -i ARG_NO_GCC_FALLBACK=0 MAX_GCC_FALLBACKS=5
++LLVM_PROFILE=false
++PORTAGE_CONFDIR="/etc/portage"
++MTIMEDB="/var/cache/edb/mtimedb"
+ declare -i ADJUSTMENT=19
+ # force TERM if none found (e.g. when running from cron)
+ # otherwise mach builds (firefox etc.) will fail
+@@ -198,6 +202,100 @@ check_gcc_config_and_reset_if_necessary() {
+         fi
+     fi
+ }
++detect_llvm_profile() {
++    # GCC remains the default path; LLVM handling only switches on when the
++    # active profile or make.conf says so
++    if [[ "$(portageq envvar CC)" == *clang* || \
++          "$(readlink -f "${PORTAGE_CONFDIR}/make.profile")" == */llvm* ]]; then
++        LLVM_PROFILE=true
++        show "LLVM/Clang configuration detected (GCC kept as fallback)"
++    fi
++}
++reload_environment() {
++    env-update
++    if [ -s "${ETCPROFILE}" ]; then
++        set +eu
++        source "${ETCPROFILE}"
++        set -eu
++    fi
++}
++ensure_llvm_toolchain_is_up_to_date() {
++    "${LLVM_PROFILE}" || return 0
++    show "Bringing Clang and LLD up to date before @world..."
++    ${EMERGE} ${ASKFLAG} ${VERBOSITYFLAG} --oneshot --update \
++        llvm-core/clang llvm-core/lld || \
++        warning "Could not update LLVM toolchain: proceeding anyway"
++    # pick up a new LLVM slot in PATH
++    reload_environment
++}
++write_gcc_fallback_env() {
++    local ENVFILE="${PORTAGE_CONFDIR}/env/gcc-fallback.conf"
++    [[ -e "${ENVFILE}" ]] && return 0
++    mkdir -p "${ENVFILE%/*}"
++    cat > "${ENVFILE}" << 'CONF'
++CC="${CHOST}-gcc"
++CXX="${CHOST}-g++"
++CPP="${CHOST}-gcc -E"
++AR="${CHOST}-gcc-ar"
++NM="${CHOST}-gcc-nm"
++RANLIB="${CHOST}-gcc-ranlib"
++LD="${CHOST}-ld.bfd"
++OBJCOPY="${CHOST}-objcopy"
++STRIP="${CHOST}-strip"
++CFLAGS="-O2 -pipe"
++CXXFLAGS="${CFLAGS}"
++FCFLAGS="${CFLAGS}"
++FFLAGS="${CFLAGS}"
++LDFLAGS="-Wl,-O1 -Wl,--as-needed"
++CONF
++}
++first_package_in_resume_list() {
++    python3 -I - "${MTIMEDB}" << 'PY' | sed -E 's/-[0-9]+(\.[0-9]+)*[a-z]?(_(alpha|beta|pre|rc|p)[0-9]*)*(-r[0-9]+)?$//'
++import json, sys
++try:
++    print(json.load(open(sys.argv[1]))["resume"]["mergelist"][0][2])
++except (OSError, KeyError, IndexError, ValueError):
++    pass
++PY
++}
++resume_with_gcc_fallback() {
++    # only reached after the normal -j1 retry has failed, so parallelism and
++    # distcc problems have already been ruled out
++    "${LLVM_PROFILE}" || return 1
++    ((ARG_NO_GCC_FALLBACK==0)) || return 1
++    local PKG ENTRY FILE
++    local PKGENV="${PORTAGE_CONFDIR}/package.env"
++    local -i TRIES=0
++    write_gcc_fallback_env
++    while ((TRIES++ < MAX_GCC_FALLBACKS)); do
++        PKG="$(first_package_in_resume_list)"
++        [[ -n "${PKG}" ]] || return 1
++        if [[ -d "${PKGENV}" || ! -e "${PKGENV}" ]]; then
++            mkdir -p "${PKGENV}"
++            FILE="${PKGENV}/zz-gcc-fallback"
++        else
++            FILE="${PKGENV}"
++        fi
++        ENTRY="${PKG} gcc-fallback.conf"
++        grep -qxF "${ENTRY}" "${FILE}" 2>/dev/null && return 1
++        echo "${ENTRY}" >> "${FILE}"
++        warning "Retrying ${PKG} with GCC (recorded in ${FILE})"
++        if MAKEOPTS="${MAKEOPTS-} -j1" FEATURES="${NOPUMP}" \
++            ${EMERGE} --resume --jobs=1 --keep-going=n; then
++            return 0
++        fi
++    done
++    return 1
++}
++refresh_init_system() {
++    if [[ -d /run/systemd/system ]]; then
++        show "Re-executing systemd manager..."
++        systemctl daemon-reexec || warning "daemon-reexec failed"
++    elif [[ -d /run/openrc ]]; then
++        show "Refreshing OpenRC dependency cache..."
++        rc-update -u || warning "rc-update -u failed"
++    fi
++}
+ display_greeting() {
+     show "Gentoo System Updater v${VERSION}"
+ }
+@@ -294,9 +392,11 @@ update_all_packages_in_world_set_and_dependencies() {
+         --with-bdeps=y --changed-use --update --backtrack=50 @world; then
+         # per make manpage, if multiple "j" opts are specified, the last
+         # one takes precedence, so this is legitimate
+-        if MAKEOPTS="${MAKEOPTS-} -j1" FEATURES="${NOPUMP}" ${EMERGE} --resume; then
++        if MAKEOPTS="${MAKEOPTS-} -j1" FEATURES="${NOPUMP}" ${EMERGE} --resume --jobs=1 --keep-going=n; then
+             warning "emerge completed successfully, but only by restricting"
+             warning "build parallelism and distcc"
++        elif resume_with_gcc_fallback; then
++            warning "emerge completed successfully, using GCC for some packages"
+         else
+             # we still have a problem, allow the user to attempt to fix if
+             # running interactively
+@@ -612,6 +712,7 @@ Options:
+                         do not attempt to run /etc/cron.weekly/fixup, even
+                         where this file is present and executable (fixups
+                         are only in use on aarch64 systems)
++      --no-gcc-fallback on LLVM profiles, don't retry failed packages with GCC
+   -h, --help            show this help message and exit
+   -i, --ignore-required-changes
+                         don't exit with an error in the event that user-driven
+@@ -707,7 +808,7 @@ process_command_line_options() {
+     declare -i RC
+     set +e
+         # error trapping off, as we want to handle errors
+-        TEMP="$(getopt -o aAb:cCde:EFhikmMnNpr:SvVx: --long ask,alert,buildkernel-args:,dispatch-conf,no-custom-updaters,deploy-from-staging,emerge-args:,no-emtee,no-fixups,help,ignore-required-changes,keep-old-distfiles,no-eix-metadata-update,no-module-rebuild,no-kernel-upgrade,no-nocache,no-perl-cleaner,adjustment:,no-eix-sync,verbose,version,eix-sync-args: -n "${PROGNAME}" -- "${@}")"
++        TEMP="$(getopt -o aAb:cCde:EFhikmMnNpr:SvVx: --long no-gcc-fallback,ask,alert,buildkernel-args:,dispatch-conf,no-custom-updaters,deploy-from-staging,emerge-args:,no-emtee,no-fixups,help,ignore-required-changes,keep-old-distfiles,no-eix-metadata-update,no-module-rebuild,no-kernel-upgrade,no-nocache,no-perl-cleaner,adjustment:,no-eix-sync,verbose,version,eix-sync-args: -n "${PROGNAME}" -- "${@}")"
+         RC="${?}"
+     set -e
+     if ((RC!=0)); then
+@@ -741,6 +842,7 @@ process_command_line_options() {
+             -m|--no-eix-metadata-update) ARG_NO_EIX_METADATA_UPDATE=1 ; shift ;;
+             -M|--no-module-rebuild) ARG_NO_MODULE_REBUILD=1 ; shift ;;
+             -n|--no-kernel-upgrade) ARG_NO_KERNEL_UPGRADE=1 ; shift ;;
++            --no-gcc-fallback) ARG_NO_GCC_FALLBACK=1 ; shift ;;
+             -N|--no-nocache) ARG_NO_NOCACHE=1 ; shift ;;
+             -p|--no-perl-cleaner) ARG_NO_PERL_CLEANER=1 ; shift ;;
+             -r|--adjustment)
+@@ -804,12 +906,14 @@ process_command_line_options "${@}"
+ check_if_using_webrsync_gpg
+ check_if_using_distcc
+ display_greeting
++detect_llvm_profile
+ check_gcc_config_and_reset_if_necessary
+ update_portage_tree_and_sync_eix
+ remove_any_prior_emerge_resume_history
+ run_fixups_if_present
+ ensure_portage_itself_is_up_to_date
+ ensure_genup_itself_is_up_to_date
++ensure_llvm_toolchain_is_up_to_date
+ try_emtee_update_if_enabled
+ update_all_packages_in_world_set_and_dependencies
+ remove_unreferenced_packages
+@@ -824,6 +928,7 @@ rebuild_packages_depending_on_stale_libraries
+ purge_old_distfiles_if_desired
+ copy_new_kernel_from_staging_if_present_and_desired
+ update_environment
++refresh_init_system
+ update_eix_metadata
+ run_custom_updaters_if_present
+ display_final_status
